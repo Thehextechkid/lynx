@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+*.pdb
+*.log
+
+# Local installer output
+/dist/
+
+# Signing material (self-signed certs / private keys)
+/signing/
+*.pfx
+
+# Bundled mpv binaries. Fetch with: powershell -File tools/fetch-mpv.ps1
+# The GPL/copyright/source-offer notices in this folder are still committed.
+/installer/mpv/*.exe
+/installer/mpv/*.dll
+/installer/mpv/mpv.com
+
+# OS/editor cruft
+.DS_Store
+Thumbs.db

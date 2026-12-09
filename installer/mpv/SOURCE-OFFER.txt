@@ -1,0 +1,13 @@
+Written offer for mpv source code
+=================================
+
+Lynx bundles mpv, which is licensed under the GNU General Public License
+version 2 or later (GPLv2+).
+
+For three years from the date you received this software, the distributor
+will provide, on request, the complete corresponding source code for the
+bundled mpv at no more than the cost of physically performing the
+distribution.
+
+mpv source code: https://github.com/mpv-player/mpv
+Bundled build: the mpv CI MSVC build (winget package mpv-player.mpv-CI.MSVC).

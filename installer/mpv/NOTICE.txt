@@ -1,0 +1,8 @@
+﻿Lynx bundles mpv for video playback.
+
+mpv is free software, licensed under the GNU General Public License
+version 2 or later. Source code: https://github.com/mpv-player/mpv
+
+The bundled Microsoft Visual C++ runtime DLLs (MSVCP140,
+VCRUNTIME140, VCRUNTIME140_1) are redistributable components of the
+Microsoft Visual C++ Redistributable.
