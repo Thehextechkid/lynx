@@ -86,42 +86,9 @@ src/player.rs  embedded mpv playback (Win32 child window + JSON IPC)
 src/theme.rs   palette, typography and shared UI primitives
 ```
 
-## Design
 
-Dark, near-black surfaces with a single amber accent (Plex orange), Segoe UI for
-native typography, 8–10 px rounded corners, hairline borders and generous spacing.
-Stat cards, pills, nav rows, artwork tiles and toasts are shared primitives in
-`src/theme.rs`, so future screens stay consistent.
 
-Rendering uses eframe's **wgpu** backend. The default glow backend lets the Windows
-compositor stretch the last frame during live window resizes (egui issue #903),
-which reads as shimmering/stretching posters.
 
-The Plex API is unofficial. `src/plex.rs` accepts numbers-or-strings for every
-scalar because Plex is inconsistent between XML and JSON output.
 
-## Roadmap
 
-| Phase | Scope |
-|---|---|
-| 0 ✅ | Connect, libraries, poster grid, details, search, external player |
-| 1 ✅ | Seasons/episodes drill-down, albums/tracks, collections, breadcrumbs, continue watching, sorting |
-| 2 ✅ | Dashboard: now-playing sessions, activity, bandwidth, remote session control, recently added |
-| 3 ✅ | Library admin (scan/force/analyze/empty trash) and full server preferences editor |
-| 4 ✅ | Metadata editing, playlists (create/add/delete), collections (create/add/delete) |
-| 5 ✅ | Embedded player (mpv child window + JSON IPC), audio/subtitle tracks, quality/transcode switching |
-| 6 | Live TV / DVR, watch history, multi-server / remote access |
 
-Known limits in Phase 5: no fullscreen or picture-in-picture, leaving the player stops
-playback, and switching quality restarts the stream at the current position.
-
-Deferred from Phase 4: renaming playlists/collections, removing individual items from
-them, and smart playlists/collections.
-
-## Tests
-
-```powershell
-cargo test live -- --ignored --nocapture
-```
-
-Hits the local server to verify preferences/session parsing (needs Plex running).
