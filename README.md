@@ -1,4 +1,4 @@
-<img width="1919" height="1079" alt="Screenshot 2026-12-10 151251" src="https://github.com/user-attachments/assets/3e34d081-989d-4739-91e1-bd4b5c0f07da" /># Lynx
+# Lynx
 <img width="1919" height="1079" alt="Screenshot 2026-12-10 151251" src="https://github.com/user-attachments/assets/3fdb5cdf-60a4-48ba-b2de-205353e8496d" />
 
 
