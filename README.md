@@ -3,7 +3,6 @@
 A native Windows desktop client for a local Plex Media Server, written in Rust
 (`egui`/`eframe`). No WebView, no Electron.
 
-**Status: Phase 5** — connect, drill down, dashboard, server admin, editing, playlists, collections and an embedded player.
 
 ## What works today
 
