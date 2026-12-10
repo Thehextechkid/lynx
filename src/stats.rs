@@ -40,12 +40,7 @@ impl History {
     }
 
     /// Collect the values inside the window, capped at the last 240 points.
-    pub fn series(
-        &self,
-        now: f64,
-        window_secs: f64,
-        pick: fn(&Sample) -> f32,
-    ) -> Vec<f32> {
+    pub fn series(&self, now: f64, window_secs: f64, pick: fn(&Sample) -> f32) -> Vec<f32> {
         let cutoff = now - window_secs;
         let mut out: Vec<f32> = self
             .samples

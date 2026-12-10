@@ -4,7 +4,7 @@
 //! Plex returns an auth token, then look up the servers the account can reach
 //! and pick the first working connection.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 
 const PLEX_TV: &str = "https://plex.tv";
@@ -35,8 +35,32 @@ pub struct Resource {
     pub name: String,
     #[serde(default)]
     pub provides: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub owned: bool,
     #[serde(default)]
     pub connections: Vec<Connection>,
+}
+
+fn de_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scalar {
+        Bool(bool),
+        Num(f64),
+        Str(String),
+    }
+    match Option::<Scalar>::deserialize(d)? {
+        Some(Scalar::Bool(b)) => Ok(b),
+        Some(Scalar::Num(n)) => Ok(n != 0.0),
+        Some(Scalar::Str(s)) => Ok(matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )),
+        None => Ok(false),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,15 +93,31 @@ pub fn auth_url(client_id: &str, code: &str) -> String {
 
 pub fn poll_pin(client_id: &str, id: u64) -> Result<Option<String>, String> {
     let url = format!("{PLEX_TV}/api/v2/pins/{id}");
-    let resp = headers(ureq::get(&url), client_id)
+    let resp = match headers(ureq::get(&url), client_id)
         .timeout(Duration::from_secs(20))
         .call()
-        .map_err(|e| format!("Plex PIN poll failed: {e}"))?;
+    {
+        Ok(resp) => resp,
+        // Plex commonly answers 404 while the PIN is still awaiting approval.
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        // Transient failures are prefixed so the caller can retry until the
+        // PIN deadline instead of aborting sign-in on the first blip.
+        Err(ureq::Error::Status(code @ (408 | 425 | 429), _)) => {
+            return Err(format!("transient: Plex PIN poll HTTP {code}"))
+        }
+        Err(ureq::Error::Status(code, _)) if (500..=599).contains(&code) => {
+            return Err(format!("transient: Plex PIN poll HTTP {code}"))
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("fatal: Plex PIN poll HTTP {code}"))
+        }
+        Err(e) => return Err(format!("transient: Plex PIN poll failed: {e}")),
+    };
     let body = resp
         .into_string()
-        .map_err(|e| format!("Plex PIN poll read failed: {e}"))?;
-    let pin: Pin =
-        serde_json::from_str(&body).map_err(|e| format!("Plex PIN poll response: {e}"))?;
+        .map_err(|e| format!("transient: Plex PIN poll read failed: {e}"))?;
+    let pin: Pin = serde_json::from_str(&body)
+        .map_err(|e| format!("transient: Plex PIN poll response: {e}"))?;
     Ok(pin.auth_token.filter(|token| !token.is_empty()))
 }
 
@@ -106,10 +146,13 @@ fn test_connection(base: &str, token: &str) -> bool {
 
 /// Return the first reachable server connection as `(base_url, server_name)`.
 pub fn pick_server(servers: &[Resource], token: &str) -> Result<(String, String), String> {
-    for server in servers
+    let mut candidates: Vec<&Resource> = servers
         .iter()
         .filter(|s| s.provides.split(',').any(|p| p.trim() == "server"))
-    {
+        .collect();
+    // Prefer servers this account owns over servers merely shared with it.
+    candidates.sort_by_key(|s| !s.owned);
+    for server in candidates {
         let mut connections: Vec<&Connection> = server
             .connections
             .iter()
@@ -137,4 +180,17 @@ pub fn new_client_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("lynx-{:x}-{:x}", nanos, std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_url_shape() {
+        assert_eq!(
+            auth_url("lynx-abc-123", "XYZ9"),
+            "https://app.plex.tv/auth#?clientID=lynx-abc-123&code=XYZ9&context%5Bdevice%5D%5Bproduct%5D=Lynx"
+        );
+    }
 }

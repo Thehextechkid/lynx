@@ -38,10 +38,9 @@ pub fn apply(ctx: &egui::Context) {
         .join("Fonts");
 
     if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-        fonts.font_data.insert(
-            "segoe".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
+        fonts
+            .font_data
+            .insert("segoe".to_owned(), Arc::new(FontData::from_owned(bytes)));
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -85,8 +84,14 @@ pub fn apply(ctx: &egui::Context) {
             TextStyle::Monospace,
             FontId::new(12.0, FontFamily::Monospace),
         ),
-        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(13.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        ),
     ]
     .into();
 
@@ -208,22 +213,17 @@ pub fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
 /// Full-width sidebar navigation row. Returns true when clicked.
 pub fn nav_item(ui: &mut egui::Ui, selected: bool, glyph: &str, label: &str) -> bool {
     let width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
     let hovered = response.hovered();
 
     if selected || hovered {
         let fill = if selected { ACCENT_SOFT } else { SURFACE_HOVER };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     }
 
     let glyph_color = if selected { ACCENT } else { MUTED };
     let label_color = if selected || hovered { TEXT } else { MUTED };
-    let glyph_rect = egui::Rect::from_min_max(
-        rect.min + egui::vec2(12.0, 0.0),
-        rect.max,
-    );
+    let glyph_rect = egui::Rect::from_min_max(rect.min + egui::vec2(12.0, 0.0), rect.max);
     ui.painter().text(
         glyph_rect.left_center(),
         egui::Align2::LEFT_CENTER,

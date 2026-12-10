@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Deserializer};
+use std::io::Read as _;
 use std::time::Duration;
 
 /// Sort menu offered for library roots. Plex sort syntax: `field` or `field:desc`.
@@ -27,17 +28,17 @@ pub struct Client {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Info {
-    #[serde(default, rename = "friendlyName")]
+    #[serde(default, deserialize_with = "de_opt_str", rename = "friendlyName")]
     pub friendly_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_str")]
     pub version: Option<String>,
-    #[serde(default, rename = "machineIdentifier")]
+    #[serde(default, deserialize_with = "de_opt_str", rename = "machineIdentifier")]
     pub machine_identifier: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_str")]
     pub claimed: Option<String>,
-    #[serde(default, rename = "platform")]
+    #[serde(default, deserialize_with = "de_opt_str", rename = "platform")]
     pub platform: Option<String>,
-    #[serde(default, rename = "platformVersion")]
+    #[serde(default, deserialize_with = "de_opt_str", rename = "platformVersion")]
     pub platform_version: Option<String>,
 }
 
@@ -118,7 +119,11 @@ pub struct Item {
     pub grandparent_thumb: Option<String>,
     #[serde(default, deserialize_with = "de_opt_str", rename = "parentRatingKey")]
     pub parent_rating_key: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_str", rename = "grandparentRatingKey")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_str",
+        rename = "grandparentRatingKey"
+    )]
     pub grandparent_rating_key: Option<String>,
     #[serde(default, deserialize_with = "de_opt_str")]
     pub composite: Option<String>,
@@ -381,6 +386,23 @@ mod tests {
         );
         assert!(!playlists.is_empty(), "expected at least one playlist");
     }
+
+    #[test]
+    fn percent_encode_encodes_reserved() {
+        assert_eq!(percent_encode("a b/c?d=e&f"), "a%20b%2Fc%3Fd%3De%26f");
+        assert_eq!(percent_encode("Az09-_.~"), "Az09-_.~");
+    }
+
+    #[test]
+    fn item_tolerates_string_and_number_scalars() {
+        let item: Item = serde_json::from_str(
+            r#"{"ratingKey":12345,"year":"1999","duration":60000,"viewOffset":30000}"#,
+        )
+        .expect("item");
+        assert_eq!(item.rating_key.as_deref(), Some("12345"));
+        assert_eq!(item.year, Some(1999));
+        assert_eq!(item.progress(), Some(0.5));
+    }
 }
 
 impl Client {
@@ -435,7 +457,7 @@ impl Client {
         }
         let r: Resp = self.get_json("/")?;
         let mut info = r.mc;
-        if info.version.is_none() {
+        if info.version.is_none() || info.machine_identifier.is_none() || info.claimed.is_none() {
             // Fall back to /identity, which always reports the version.
             #[derive(Deserialize)]
             struct IdResp {
@@ -474,19 +496,22 @@ impl Client {
 
     pub fn section_items(&self, section_key: &str, sort: usize) -> Result<Vec<Item>, String> {
         let sort = SORTS.get(sort).map(|s| s.1).unwrap_or(SORTS[0].1);
-        let path = format!(
-            "/library/sections/{}/all?X-Plex-Container-Start=0&X-Plex-Container-Size=5000&sort={}",
-            section_key, sort
-        );
-        self.metadata_list(&path)
+        let section_key = section_key.to_string();
+        self.metadata_list_paged(5000, |start| {
+            format!(
+                "/library/sections/{section_key}/all?X-Plex-Container-Start={start}&X-Plex-Container-Size=5000&sort={sort}"
+            )
+        })
     }
 
     /// Seasons of a show, albums of an artist, episodes of a season, tracks of an album.
     pub fn children(&self, rating_key: &str) -> Result<Vec<Item>, String> {
-        let path = format!(
-            "/library/metadata/{rating_key}/children?X-Plex-Container-Start=0&X-Plex-Container-Size=2000"
-        );
-        self.metadata_list(&path)
+        let rating_key = rating_key.to_string();
+        self.metadata_list_paged(2000, |start| {
+            format!(
+                "/library/metadata/{rating_key}/children?X-Plex-Container-Start={start}&X-Plex-Container-Size=2000"
+            )
+        })
     }
 
     /// "Continue watching" for one library (empty on servers/sections without it).
@@ -530,10 +555,7 @@ impl Client {
         offset: Option<u64>,
     ) -> Result<(), String> {
         let mut path = format!("/player/playback/{action}");
-        path.push_str(&format!(
-            "?session={session_id}&commandID={}",
-            command_id()
-        ));
+        path.push_str(&format!("?session={session_id}&commandID={}", command_id()));
         if let Some(ms) = offset {
             path.push_str(&format!("&offset={ms}"));
         }
@@ -575,11 +597,7 @@ impl Client {
 
     /// Write one preference. Plex expects `PUT /:/prefs?<id>=<value>`.
     pub fn set_pref(&self, id: &str, value: &str) -> Result<(), String> {
-        let path = format!(
-            "/:/prefs?{}={}",
-            percent_encode(id),
-            percent_encode(value)
-        );
+        let path = format!("/:/prefs?{}={}", percent_encode(id), percent_encode(value));
         let url = self.url(&path);
         ureq::request("PUT", &url)
             .set("X-Plex-Token", &self.token)
@@ -626,10 +644,12 @@ impl Client {
     }
 
     pub fn playlist_items(&self, id: &str) -> Result<Vec<Item>, String> {
-        let path = format!(
-            "/playlists/{id}/items?X-Plex-Container-Start=0&X-Plex-Container-Size=5000"
-        );
-        self.metadata_list(&path)
+        let id = id.to_string();
+        self.metadata_list_paged(5000, |start| {
+            format!(
+                "/playlists/{id}/items?X-Plex-Container-Start={start}&X-Plex-Container-Size=5000"
+            )
+        })
     }
 
     /// Create an empty playlist. `kind` is `video`, `audio` or `photo`.
@@ -665,8 +685,7 @@ impl Client {
     }
 
     pub fn delete_playlist(&self, id: &str) -> Result<(), String> {
-        self.send("DELETE", &format!("/playlists/{id}"))
-            .map(|_| ())
+        self.send("DELETE", &format!("/playlists/{id}")).map(|_| ())
     }
 
     // ------------------------------------------------------------- collections
@@ -764,6 +783,47 @@ impl Client {
         Ok(r.mc.md)
     }
 
+    /// Fetch every page of a container-paginated listing (`make_path(start)`),
+    /// so libraries/playlists larger than one page are not silently truncated.
+    fn metadata_list_paged<F>(&self, page_size: usize, make_path: F) -> Result<Vec<Item>, String>
+    where
+        F: Fn(usize) -> String,
+    {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(rename = "MediaContainer")]
+            mc: Mc,
+        }
+        #[derive(Deserialize)]
+        struct Mc {
+            #[serde(default, rename = "Metadata")]
+            md: Vec<Item>,
+            #[serde(default, rename = "totalSize", deserialize_with = "de_opt_u64")]
+            total_size: Option<u64>,
+        }
+        let mut out: Vec<Item> = Vec::new();
+        let mut start = 0usize;
+        // Hard page cap: guards against a server ignoring `start` and
+        // returning the same full page forever (1M items at page_size 5000).
+        for _ in 0..200 {
+            let path = make_path(start);
+            let r: Resp = self.get_json(&path)?;
+            let total = r.mc.total_size;
+            let page_len = r.mc.md.len();
+            out.extend(r.mc.md);
+            start += page_len;
+            if page_len < page_size || page_len == 0 {
+                break;
+            }
+            if let Some(total) = total {
+                if start as u64 >= total {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Download and decode artwork into an egui-ready image.
     pub fn fetch_image(&self, path: &str, max_w: u32, max_h: u32) -> Result<ImageData, String> {
         let url = self.art_url(path);
@@ -771,10 +831,15 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .call()
             .map_err(|e| format!("image {path}: {e}"))?;
+        const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
         let mut bytes: Vec<u8> = Vec::with_capacity(64 * 1024);
         resp.into_reader()
+            .take(MAX_IMAGE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("image {path}: read: {e}"))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(format!("image {path}: too large"));
+        }
         decode_image(&bytes, max_w, max_h)
             .ok_or_else(|| format!("image {path}: unsupported or corrupt image"))
     }
@@ -802,7 +867,7 @@ fn decode_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<ImageData> {
     })
 }
 
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         match b {

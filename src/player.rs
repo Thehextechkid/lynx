@@ -8,13 +8,16 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumChildWindows, FindWindowW, MoveWindow, ShowWindow,
-    SW_HIDE, SW_SHOW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowW, GetWindowTextW,
+    GetWindowThreadProcessId, MoveWindow, ShowWindow, SW_HIDE, SW_SHOW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,10 +94,17 @@ impl Track {
 }
 
 fn log(message: &str) {
+    let path = std::env::temp_dir().join("lynx_player.log");
+    // Keep the debug log bounded so long sessions cannot grow it forever.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 1_000_000 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("lynx_player.log"))
+        .open(&path)
     {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -113,6 +123,8 @@ pub struct Player {
     exec: Option<PathBuf>,
     ipc_path: String,
     ipc_tx: Option<Sender<String>>,
+    ipc_ready: Arc<AtomicBool>,
+    ipc_done: Arc<AtomicBool>,
     events: Receiver<Value>,
     event_tx: Sender<Value>,
 
@@ -142,6 +154,8 @@ impl Player {
             exec: find_mpv(),
             ipc_path: format!("\\\\.\\pipe\\lynx-mpv-{}", std::process::id()),
             ipc_tx: None,
+            ipc_ready: Arc::new(AtomicBool::new(false)),
+            ipc_done: Arc::new(AtomicBool::new(false)),
             events,
             event_tx,
             tracks: Vec::new(),
@@ -166,29 +180,37 @@ impl Player {
     /// Create the child window and start mpv if it is not running yet.
     pub fn ensure(&mut self) -> Result<(), String> {
         if self.process.is_some() {
-            let exited = {
+            let alive = {
                 let process = self.process.as_mut().unwrap();
                 match process.try_wait() {
-                    Ok(None) => return Ok(()),
+                    Ok(None) => true,
                     Ok(Some(status)) => {
                         log(&format!("mpv exited: {status}"));
-                        true
+                        false
                     }
                     Err(e) => {
                         log(&format!("mpv wait failed: {e}"));
-                        true
+                        false
                     }
                 }
             };
-            if exited {
-                // mpv died; reset and restart it below.
-                self.process = None;
-                self.ipc_tx = None;
-                self.loaded = false;
-                self.ended = false;
-                self.tracks.clear();
-                self.error = Some("mpv exited; restarting".to_string());
+            if alive {
+                // If the IPC connect thread already gave up, retry instead of
+                // silently sending commands into a dropped channel forever.
+                if !self.ipc_ready.load(Ordering::SeqCst) && self.ipc_done.load(Ordering::SeqCst) {
+                    self.connect_ipc();
+                }
+                return Ok(());
             }
+            // mpv died; reset and restart it below.
+            self.process = None;
+            self.ipc_tx = None;
+            self.ipc_ready = Arc::new(AtomicBool::new(false));
+            self.ipc_done = Arc::new(AtomicBool::new(false));
+            self.loaded = false;
+            self.ended = false;
+            self.tracks.clear();
+            self.error = Some("mpv exited; restarting".to_string());
         }
         let exec = self.exec.clone().ok_or_else(|| {
             "mpv not found — install it with: winget install mpv-player.mpv-CI.MSVC".to_string()
@@ -196,8 +218,11 @@ impl Player {
 
         if self.child == 0 {
             unsafe {
-                let title = wide("Lynx");
-                let parent = FindWindowW(std::ptr::null(), title.as_ptr());
+                let mut parent = find_parent_window();
+                if parent.is_null() {
+                    let title = wide("Lynx");
+                    parent = FindWindowW(std::ptr::null(), title.as_ptr());
+                }
                 if parent.is_null() {
                     return Err("Could not find the application window".into());
                 }
@@ -252,7 +277,9 @@ impl Player {
             });
 
         log(&format!("spawning mpv: {}", exec.display()));
-        let child = cmd.spawn().map_err(|e| format!("Could not start mpv: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start mpv: {e}"))?;
         log(&format!("mpv pid {}", child.id()));
         self.process = Some(child);
         self.connect_ipc();
@@ -262,12 +289,16 @@ impl Player {
     fn connect_ipc(&mut self) {
         let (cmd_tx, cmd_rx) = channel::<String>();
         self.ipc_tx = Some(cmd_tx);
+        let ready = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        self.ipc_ready = ready.clone();
+        self.ipc_done = done.clone();
         let path = self.ipc_path.clone();
         let evt = self.event_tx.clone();
 
         std::thread::spawn(move || {
             let mut file = None;
-            for _ in 0..120 {
+            for _ in 0..240 {
                 if let Ok(f) = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -280,6 +311,7 @@ impl Player {
             }
             let Some(file) = file else {
                 log("IPC connect timed out");
+                done.store(true, Ordering::SeqCst);
                 return;
             };
             log("IPC connected");
@@ -312,9 +344,11 @@ impl Player {
             for command in observe {
                 if let Err(e) = writeln!(writer, "{command}") {
                     log(&format!("ipc write failed (observe): {e}"));
+                    done.store(true, Ordering::SeqCst);
                     return;
                 }
             }
+            ready.store(true, Ordering::SeqCst);
             while let Ok(line) = cmd_rx.recv() {
                 let shown: String = line
                     .split('?')
@@ -329,12 +363,21 @@ impl Player {
                     break;
                 }
             }
+            done.store(true, Ordering::SeqCst);
         });
     }
 
     /// Drain mpv events. Returns true when any state changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if self.process.is_some()
+            && self.ipc_done.load(Ordering::SeqCst)
+            && !self.ipc_ready.load(Ordering::SeqCst)
+            && self.error.is_none()
+        {
+            self.error = Some("mpv IPC failed to connect".to_string());
+            changed = true;
+        }
         while let Ok(value) = self.events.try_recv() {
             changed = true;
             if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
@@ -521,6 +564,8 @@ impl Player {
             let _ = process.kill();
             let _ = process.wait();
         }
+        // mpv's own log can contain stream URLs (with tokens); don't keep it.
+        let _ = std::fs::remove_file(std::env::temp_dir().join("lynx_mpv.log"));
         if self.child != 0 {
             unsafe {
                 DestroyWindow(as_hwnd(self.child));
@@ -606,6 +651,35 @@ fn as_hwnd(value: isize) -> HWND {
     value as HWND
 }
 
+/// Find this process's own top-level "Lynx" window (PID-checked, unlike a
+/// plain title search which can match another instance or app).
+fn find_parent_window() -> HWND {
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe {
+        let _ = EnumWindows(Some(find_lynx_window), &mut found as *mut HWND as LPARAM);
+    }
+    found
+}
+
+unsafe extern "system" fn find_lynx_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != std::process::id() {
+        return 1;
+    }
+    let mut buf = [0u16; 64];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    if String::from_utf16_lossy(&buf[..len as usize]) == "Lynx" {
+        *(lparam as *mut HWND) = hwnd;
+        0
+    } else {
+        1
+    }
+}
+
 /// Locate mpv.exe (PATH, common install dirs, winget package cache).
 pub fn find_mpv() -> Option<PathBuf> {
     // Prefer the copy bundled with the app (`{app}\mpv\mpv.exe`).
@@ -643,10 +717,7 @@ pub fn find_mpv() -> Option<PathBuf> {
         );
         candidates.push(base.join("Programs").join("mpv").join("mpv.exe"));
 
-        let packages = base
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Packages");
+        let packages = base.join("Microsoft").join("WinGet").join("Packages");
         if let Ok(entries) = std::fs::read_dir(&packages) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
@@ -665,4 +736,32 @@ pub fn find_mpv() -> Option<PathBuf> {
     }
 
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_masks_token_values() {
+        let out = redact("GET /x?X-Plex-Token=secret123&foo=bar end");
+        assert!(out.contains("X-Plex-Token=***"), "{out}");
+        assert!(!out.contains("secret123"), "{out}");
+        assert!(out.contains("foo=bar"), "{out}");
+    }
+
+    #[test]
+    fn parse_tracks_filters_and_reads() {
+        let data = json!([
+            {"id": 1, "type": "video", "title": "movie"},
+            {"id": 2, "type": "audio", "title": "English", "lang": "eng", "codec": "aac", "selected": true},
+            {"id": 3, "type": "sub", "title": "CC", "selected": false},
+        ]);
+        let tracks = parse_tracks(&data);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].kind, "audio");
+        assert!(tracks[0].selected);
+        assert_eq!(tracks[1].kind, "sub");
+        assert!(!tracks[1].selected);
+    }
 }

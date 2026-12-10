@@ -14,10 +14,9 @@ mod theme;
 
 use eframe::egui;
 use player::{Player, Quality};
-use plex::{Client, Info, Item, NowPlaying, Pref, Section, SORTS};
+use plex::{percent_encode, Client, Info, Item, NowPlaying, Pref, Section, SORTS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 const DEFAULT_BASE: &str = "http://127.0.0.1:32400";
@@ -41,11 +40,7 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
-        "Lynx",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    eframe::run_native("Lynx", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 /// Window/taskbar icon, decoded from the generated PNG.
@@ -59,18 +54,52 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn open_url(url: &str) {
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+fn open_url(url: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let operation = wide("open");
+    let file = wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    // ShellExecuteW returns an HINSTANCE; values above 32 indicate success.
+    result as isize > 32
 }
 
 // ------------------------------------------------------------------ messaging
 
+// Every async reply carries the generation/epoch it was issued under, so
+// stale responses (slower earlier requests, previous server sessions) can
+// be dropped in `handle()` instead of overwriting newer state.
 enum Msg {
-    Connected(Result<(Info, Vec<Section>), String>),
-    PinReady(Result<auth::Pin, String>),
-    SignInDone(Result<(String, String), String>),
-    AutoPlay(Result<Option<Item>, String>),
-    PlayReady(Result<(Item, String), String>),
+    Connected {
+        gen: u64,
+        token: String,
+        base: String,
+        res: Result<(Info, Vec<Section>), String>,
+    },
+    PinReady(u64, Result<auth::Pin, String>),
+    SignInDone(u64, Result<(String, String), String>),
+    AutoPlay {
+        seq: u64,
+        res: Result<Option<Item>, String>,
+    },
+    PlayReady {
+        seq: u64,
+        res: Result<(Item, String), String>,
+    },
     Items {
         key: String,
         req: u64,
@@ -78,35 +107,55 @@ enum Msg {
     },
     Deck {
         section: String,
+        req: u64,
         res: Result<Vec<Item>, String>,
     },
-    Search(Result<Vec<Item>, String>),
+    Search {
+        seq: u64,
+        res: Result<Vec<Item>, String>,
+    },
     Detail {
         key: String,
         res: Result<Option<Item>, String>,
     },
     Poster {
+        epoch: u64,
         thumb: String,
         res: Result<plex::ImageData, String>,
     },
-    Sessions(Result<Vec<NowPlaying>, String>),
-    Recent(Result<Vec<Item>, String>),
+    Sessions {
+        epoch: u64,
+        res: Result<Vec<NowPlaying>, String>,
+    },
+    Recent {
+        epoch: u64,
+        res: Result<Vec<Item>, String>,
+    },
     Command {
+        epoch: u64,
         label: String,
         res: Result<(), String>,
     },
-    Prefs(Result<Vec<Pref>, String>),
+    Prefs {
+        epoch: u64,
+        res: Result<Vec<Pref>, String>,
+    },
     AdminFx {
+        epoch: u64,
         msg: String,
-        ok: bool,
         reload_prefs: bool,
     },
-    PlaylistCache(Result<Vec<Item>, String>),
+    PlaylistCache {
+        seq: u64,
+        res: Result<Vec<Item>, String>,
+    },
     CollectionCache {
+        seq: u64,
         section: String,
         res: Result<Vec<Item>, String>,
     },
     Done {
+        epoch: u64,
         msg: String,
         ok: bool,
         reload: bool,
@@ -255,9 +304,11 @@ enum SignInState {
     Error(String),
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Config {
     client_id: String,
+    /// Stored token: either legacy plaintext (old configs) or
+    /// `dpapi:<base64>` protecting DPAPI-encrypted token bytes.
     token: Option<String>,
     base: Option<String>,
     #[serde(default)]
@@ -275,17 +326,173 @@ fn config_path() -> std::path::PathBuf {
     config_dir().join("config.json")
 }
 
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    for (i, c) in B64_ALPHABET.iter().enumerate() {
+        table[*c as usize] = i as u8;
+    }
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+            } else {
+                let v = table[c as usize];
+                if v == 255 {
+                    return None;
+                }
+                vals[i] = v as u32;
+            }
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    unsafe {
+        let _ = LocalFree(output.pbData as _);
+    }
+    Some(bytes)
+}
+
+fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    unsafe {
+        let _ = LocalFree(output.pbData as _);
+    }
+    Some(bytes)
+}
+
 fn load_config() -> Config {
-    std::fs::read_to_string(config_path())
+    let mut config: Config = std::fs::read_to_string(config_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(stored) = config.token.take() {
+        config.token = if let Some(encoded) = stored.strip_prefix("dpapi:") {
+            // DPAPI blob from another user/machine cannot be decrypted: drop it.
+            b64_decode(encoded)
+                .and_then(|bytes| dpapi_unprotect(&bytes))
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        } else {
+            Some(stored) // legacy plaintext config; upgraded on next save
+        };
+    }
+    config
 }
 
 fn save_config(config: &Config) {
     let _ = std::fs::create_dir_all(config_dir());
-    if let Ok(text) = serde_json::to_string_pretty(config) {
-        let _ = std::fs::write(config_path(), text);
+    let mut stored = config.clone();
+    if let Some(token) = config.token.as_deref() {
+        stored.token = match dpapi_protect(token.as_bytes()) {
+            Some(bytes) => Some(format!("dpapi:{}", b64_encode(&bytes))),
+            None => config.token.clone(),
+        };
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&stored) {
+        // Write-then-rename so a crash mid-write cannot corrupt the config.
+        let tmp = config_dir().join("config.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, config_path()).is_err() {
+            let _ = std::fs::remove_file(config_path());
+            let _ = std::fs::rename(&tmp, config_path());
+        }
     }
 }
 
@@ -339,6 +546,9 @@ struct App {
     player_menu: Option<PlayerMenu>,
     deck_collapsed: bool,
     deck_hidden: bool,
+    /// Animated 0..1 open fraction for the continue-watching rail.
+    deck_open: f32,
+    deck_anim_at: f64,
     stats_history: stats::History,
     stats_monitor: stats::Monitor,
     stats_last: f64,
@@ -350,10 +560,18 @@ struct App {
     grid_changed_at: f64,
     nav: Vec<Frame>,
     req_seq: u64,
+    conn_seq: u64,
+    signin_seq: u64,
+    search_seq: u64,
+    play_seq: u64,
+    epoch: u64,
+    playlist_seq: u64,
+    collections_seq: u64,
 
     posters: HashMap<String, egui::TextureHandle>,
     poster_inflight: HashSet<String>,
-    poster_failed: HashSet<String>,
+    /// thumb -> egui-time before which a retry is suppressed.
+    poster_failed: HashMap<String, f64>,
     poster_order: VecDeque<String>,
 
     detail: Option<Item>,
@@ -447,6 +665,8 @@ impl App {
             player_menu: None,
             deck_collapsed: false,
             deck_hidden: false,
+            deck_open: 1.0,
+            deck_anim_at: 0.0,
             stats_history: stats::History::new(),
             stats_monitor: stats::Monitor::new(),
             stats_last: 0.0,
@@ -458,9 +678,16 @@ impl App {
             grid_changed_at: 0.0,
             nav: Vec::new(),
             req_seq: 0,
+            conn_seq: 0,
+            signin_seq: 0,
+            search_seq: 0,
+            play_seq: 0,
+            epoch: 0,
+            playlist_seq: 0,
+            collections_seq: 0,
             posters: HashMap::new(),
             poster_inflight: HashSet::new(),
-            poster_failed: HashSet::new(),
+            poster_failed: HashMap::new(),
             poster_order: VecDeque::new(),
             detail: None,
             detail_loading: false,
@@ -481,26 +708,52 @@ impl App {
         Client::new(self.base.clone(), self.token.clone())
     }
 
+    /// Drop any in-flight search reply and clear the spinner.
+    fn invalidate_search(&mut self) {
+        self.search_seq += 1;
+        self.search_loading = false;
+    }
+
     fn connect(&mut self) {
         if self.token.trim().is_empty() {
             self.status = Status::Failed("No token: paste a Plex token below.".into());
             return;
         }
+        // Invalidate every in-flight reply from the previous connection.
+        self.conn_seq += 1;
+        self.signin_seq += 1;
+        self.epoch += 1;
+        self.playlist_seq += 1;
+        self.collections_seq += 1;
+        self.invalidate_search();
+        let gen = self.conn_seq;
+        let base = self.base.clone();
+        let token = self.token.clone();
+
         self.status = Status::Connecting;
         self.prefs.clear();
         self.prefs_edits.clear();
         self.prefs_loaded = false;
+        self.prefs_loading = false;
         self.prefs_err = None;
         self.playlists_loaded = false;
+        self.playlists_loading = false;
         self.playlists_cache.clear();
         self.playlists_failed_at = 0.0;
         self.collections_cache.clear();
+        self.collections_loading.clear();
         self.collections_failed_at.clear();
         self.recent.clear();
+        self.recent_loading = false;
         self.recent_fetched = false;
         self.sessions.clear();
+        self.sessions_loading = false;
         self.sessions_at = 0.0;
         self.dash_err = None;
+        self.posters.clear();
+        self.poster_order.clear();
+        self.poster_failed.clear();
+        self.poster_inflight.clear();
         let client = self.client();
         spawn(
             &self.ctx,
@@ -510,11 +763,18 @@ impl App {
                 let sections = client.sections()?;
                 Ok((info, sections))
             },
-            Msg::Connected,
+            move |res| Msg::Connected {
+                gen,
+                token,
+                base,
+                res,
+            },
         );
     }
 
     fn start_signin(&mut self) {
+        self.signin_seq += 1;
+        let seq = self.signin_seq;
         let client_id = self.config.client_id.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -523,15 +783,16 @@ impl App {
             let pin = match auth::request_pin(&client_id) {
                 Ok(pin) => pin,
                 Err(e) => {
-                    let _ = tx.send(Msg::PinReady(Err(e)));
+                    let _ = tx.send(Msg::PinReady(seq, Err(e)));
                     ctx.request_repaint();
                     return;
                 }
             };
-            let _ = tx.send(Msg::PinReady(Ok(pin.clone())));
+            let _ = tx.send(Msg::PinReady(seq, Ok(pin.clone())));
             ctx.request_repaint();
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let mut last_error: Option<String> = None;
             let token = loop {
                 if std::time::Instant::now() >= deadline {
                     break None;
@@ -539,30 +800,54 @@ impl App {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 match auth::poll_pin(&client_id, pin.id) {
                     Ok(Some(token)) => break Some(token),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        let _ = tx.send(Msg::SignInDone(Err(e)));
+                    Ok(None) => {
+                        last_error = None;
+                        continue;
+                    }
+                    // Fatal (e.g. 401/403): abort now. Everything else is
+                    // transient: keep polling until the deadline instead of
+                    // killing sign-in on the first network blip.
+                    Err(e) if e.starts_with("fatal:") => {
+                        let _ = tx.send(Msg::SignInDone(
+                            seq,
+                            Err(e.trim_start_matches("fatal: ").to_string()),
+                        ));
                         ctx.request_repaint();
                         return;
+                    }
+                    Err(e) => {
+                        last_error = Some(e.trim_start_matches("transient: ").to_string());
+                        continue;
                     }
                 }
             };
             let Some(token) = token else {
-                let _ = tx.send(Msg::SignInDone(Err(
-                    "Sign-in timed out — please try again.".to_string(),
-                )));
+                let msg = if let Some(e) = last_error {
+                    format!("Sign-in timed out or kept failing — last error: {e}")
+                } else {
+                    "Sign-in timed out — please try again.".to_string()
+                };
+                let _ = tx.send(Msg::SignInDone(seq, Err(msg)));
                 ctx.request_repaint();
                 return;
             };
             let result = auth::resources(&token, &client_id).and_then(|servers| {
                 auth::pick_server(&servers, &token).map(|(base, _name)| (token.clone(), base))
             });
-            let _ = tx.send(Msg::SignInDone(result));
+            let _ = tx.send(Msg::SignInDone(seq, result));
             ctx.request_repaint();
         });
     }
 
     fn sign_out(&mut self) {
+        // Invalidate every in-flight reply from this session.
+        self.conn_seq += 1;
+        self.signin_seq += 1;
+        self.epoch += 1;
+        self.play_seq += 1;
+        self.playlist_seq += 1;
+        self.collections_seq += 1;
+        self.invalidate_search();
         self.player.stop();
         self.player.hide();
         self.playing_item = None;
@@ -588,10 +873,17 @@ impl App {
         self.prefs_loaded = false;
         self.playlists_cache.clear();
         self.playlists_loaded = false;
+        self.playlists_loading = false;
         self.collections_cache.clear();
+        self.collections_loading.clear();
+        self.sessions_loading = false;
+        self.recent_loading = false;
+        self.prefs_loading = false;
+        self.detail_loading = false;
         self.posters.clear();
         self.poster_order.clear();
         self.poster_failed.clear();
+        self.poster_inflight.clear();
         self.search.clear();
         self.search_results = None;
     }
@@ -602,6 +894,7 @@ impl App {
         self.screen = Screen::Browse;
         self.search.clear();
         self.search_results = None;
+        self.invalidate_search();
         self.deck_hidden = false;
         self.nav.clear();
         self.nav.push(Frame {
@@ -623,6 +916,7 @@ impl App {
         self.screen = Screen::Browse;
         self.search.clear();
         self.search_results = None;
+        self.invalidate_search();
         self.nav.clear();
         self.nav.push(Frame {
             title: "Playlists".into(),
@@ -643,6 +937,7 @@ impl App {
         self.screen = Screen::Browse;
         self.search.clear();
         self.search_results = None;
+        self.invalidate_search();
         self.nav.push(Frame {
             title: format!("{title} · Collections"),
             key: section_key,
@@ -675,6 +970,7 @@ impl App {
         }
         self.search.clear();
         self.search_results = None;
+        self.invalidate_search();
 
         self.nav.push(Frame {
             title: item.display_title(),
@@ -707,12 +1003,7 @@ impl App {
         self.nav.truncate(index + 1);
         self.detail = None;
         self.selected_key = None;
-        let reload = force_reload
-            || self
-                .nav
-                .last()
-                .map(|f| f.items.is_empty())
-                .unwrap_or(false);
+        let reload = force_reload || self.nav.last().map(|f| f.items.is_empty()).unwrap_or(false);
         if reload {
             self.reload_current();
         }
@@ -747,11 +1038,7 @@ impl App {
                     FrameKind::CollectionList => client.section_collections(&key),
                     _ => client.children(&key),
                 };
-                let _ = tx.send(Msg::Items {
-                    key,
-                    req: seq,
-                    res,
-                });
+                let _ = tx.send(Msg::Items { key, req: seq, res });
                 ctx.request_repaint();
             });
         }
@@ -761,7 +1048,11 @@ impl App {
             let section = key;
             std::thread::spawn(move || {
                 let res = client.on_deck(&section);
-                let _ = tx.send(Msg::Deck { section, res });
+                let _ = tx.send(Msg::Deck {
+                    section,
+                    req: seq,
+                    res,
+                });
                 ctx.request_repaint();
             });
         }
@@ -803,13 +1094,21 @@ impl App {
         let q = self.search.trim().to_string();
         if q.is_empty() {
             self.search_results = None;
+            self.invalidate_search();
             return;
         }
+        self.search_seq += 1;
+        let seq = self.search_seq;
         self.search_loading = true;
         self.detail = None;
         self.selected_key = None;
         let client = self.client();
-        spawn(&self.ctx, &self.tx, move || client.search(&q), Msg::Search);
+        spawn(
+            &self.ctx,
+            &self.tx,
+            move || client.search(&q),
+            move |res| Msg::Search { seq, res },
+        );
     }
 
     // -------------------------------------------------------------- dashboard
@@ -820,8 +1119,14 @@ impl App {
         }
         self.sessions_loading = true;
         self.sessions_at = now;
+        let epoch = self.epoch;
         let client = self.client();
-        spawn(&self.ctx, &self.tx, move || client.sessions(), Msg::Sessions);
+        spawn(
+            &self.ctx,
+            &self.tx,
+            move || client.sessions(),
+            move |res| Msg::Sessions { epoch, res },
+        );
     }
 
     fn refresh_recent(&mut self) {
@@ -830,8 +1135,14 @@ impl App {
         }
         self.recent_loading = true;
         self.recent_fetched = true;
+        let epoch = self.epoch;
         let client = self.client();
-        spawn(&self.ctx, &self.tx, move || client.recently_added(24), Msg::Recent);
+        spawn(
+            &self.ctx,
+            &self.tx,
+            move || client.recently_added(24),
+            move |res| Msg::Recent { epoch, res },
+        );
     }
 
     fn refresh_dashboard(&mut self, now: f64) {
@@ -856,11 +1167,12 @@ impl App {
         .to_string();
         let client = self.client();
         let action = action.to_string();
+        let epoch = self.epoch;
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
         std::thread::spawn(move || {
             let res = client.player_command(&action, &session_id, offset);
-            let _ = tx.send(Msg::Command { label, res });
+            let _ = tx.send(Msg::Command { epoch, label, res });
             wake.request_repaint();
         });
         self.toast("Sending remote command…", ctx);
@@ -874,8 +1186,14 @@ impl App {
         }
         self.prefs_loading = true;
         self.prefs_err = None;
+        let epoch = self.epoch;
         let client = self.client();
-        spawn(&self.ctx, &self.tx, move || client.prefs(), Msg::Prefs);
+        spawn(
+            &self.ctx,
+            &self.tx,
+            move || client.prefs(),
+            move |res| Msg::Prefs { epoch, res },
+        );
     }
 
     fn save_prefs(&mut self, ctx: &egui::Context) {
@@ -885,24 +1203,27 @@ impl App {
             return;
         }
         let n = changes.len();
+        let epoch = self.epoch;
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
         std::thread::spawn(move || {
-            for (id, value) in &changes {
+            for (completed, (id, value)) in changes.iter().enumerate() {
                 if let Err(e) = client.set_pref(id, value) {
                     let _ = tx.send(Msg::AdminFx {
-                        msg: format!("Save failed on {id}: {e}"),
-                        ok: false,
-                        reload_prefs: false,
+                        epoch,
+                        msg: format!("Saved {completed} of {n} settings; failed on {id}: {e}"),
+                        // Earlier writes may have landed: reload so the UI
+                        // reflects them (retain-dirty logic keeps the rest).
+                        reload_prefs: completed > 0,
                     });
                     wake.request_repaint();
                     return;
                 }
             }
             let _ = tx.send(Msg::AdminFx {
+                epoch,
                 msg: format!("Saved {n} setting{}", if n == 1 { "" } else { "s" }),
-                ok: true,
                 reload_prefs: true,
             });
             wake.request_repaint();
@@ -931,18 +1252,19 @@ impl App {
 
         let client = self.client();
         let action = action.to_string();
+        let epoch = self.epoch;
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
         let verb_for_toast = verb.clone();
         let title = section_title.clone();
         std::thread::spawn(move || {
-            let (msg, ok) = match client.section_action(&section_key, &action) {
-                Ok(()) => (format!("{verb} · {title}"), true),
-                Err(e) => (format!("{verb} failed · {title}: {e}"), false),
+            let msg = match client.section_action(&section_key, &action) {
+                Ok(()) => format!("{verb} · {title}"),
+                Err(e) => format!("{verb} failed · {title}: {e}"),
             };
             let _ = tx.send(Msg::AdminFx {
+                epoch,
                 msg,
-                ok,
                 reload_prefs: false,
             });
             wake.request_repaint();
@@ -963,12 +1285,14 @@ impl App {
             return;
         }
         self.playlists_loading = true;
+        self.playlist_seq += 1;
+        let seq = self.playlist_seq;
         let client = self.client();
         spawn(
             &self.ctx,
             &self.tx,
             move || client.playlists(),
-            Msg::PlaylistCache,
+            move |res| Msg::PlaylistCache { seq, res },
         );
     }
 
@@ -984,13 +1308,19 @@ impl App {
             return;
         }
         self.collections_loading.insert(section.to_string());
+        self.collections_seq += 1;
+        let seq = self.collections_seq;
         let client = self.client();
         let sec = section.to_string();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let res = client.section_collections(&sec);
-            let _ = tx.send(Msg::CollectionCache { section: sec, res });
+            let _ = tx.send(Msg::CollectionCache {
+                seq,
+                section: sec,
+                res,
+            });
             ctx.request_repaint();
         });
     }
@@ -1008,13 +1338,14 @@ impl App {
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
-            let (msg, ok) = match client.add_to_playlist(&playlist_id, &rating_key, &machine)
-            {
+            let (msg, ok) = match client.add_to_playlist(&playlist_id, &rating_key, &machine) {
                 Ok(()) => ("Added to playlist".to_string(), true),
                 Err(e) => (format!("Add to playlist failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: false,
@@ -1038,13 +1369,14 @@ impl App {
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
-            let (msg, ok) =
-                match client.add_to_collection(&collection_id, &rating_key, &machine) {
-                    Ok(()) => ("Added to collection".to_string(), true),
-                    Err(e) => (format!("Add to collection failed: {e}"), false),
-                };
+            let (msg, ok) = match client.add_to_collection(&collection_id, &rating_key, &machine) {
+                Ok(()) => ("Added to collection".to_string(), true),
+                Err(e) => (format!("Add to collection failed: {e}"), false),
+            };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: false,
@@ -1068,16 +1400,17 @@ impl App {
         .to_string();
         let rating_key = item.rating_key.clone().unwrap_or_default();
         self.playlists_loaded = false;
+        self.playlist_seq += 1;
+        self.playlists_loading = false;
         self.playlists_cache.clear();
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
             let created = client
                 .create_playlist(&title, &kind)
-                .and_then(|opt| {
-                    opt.ok_or_else(|| "playlist id missing from response".to_string())
-                })
+                .and_then(|opt| opt.ok_or_else(|| "playlist id missing from response".to_string()))
                 .and_then(|pid| {
                     client.add_to_playlist(&pid, &rating_key, &machine)?;
                     Ok(pid)
@@ -1087,6 +1420,7 @@ impl App {
                 Err(e) => (format!("Create playlist failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: true,
@@ -1106,9 +1440,12 @@ impl App {
     ) {
         self.collections_cache.clear();
         self.collections_failed_at.clear();
+        self.collections_seq += 1;
+        self.collections_loading.clear();
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         let title_for_msg = title.clone();
         std::thread::spawn(move || {
             let (msg, ok) = match client.create_collection(&section_key, &title, plex_type) {
@@ -1119,6 +1456,7 @@ impl App {
                 Err(e) => (format!("Create collection failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: true,
@@ -1131,16 +1469,20 @@ impl App {
 
     fn action_delete_playlist(&mut self, id: String, ctx: &egui::Context) {
         self.playlists_loaded = false;
+        self.playlist_seq += 1;
+        self.playlists_loading = false;
         self.playlists_cache.clear();
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
             let (msg, ok) = match client.delete_playlist(&id) {
                 Ok(()) => ("Playlist deleted".to_string(), true),
                 Err(e) => (format!("Delete failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: false,
@@ -1154,15 +1496,19 @@ impl App {
     fn action_delete_collection(&mut self, id: String, ctx: &egui::Context) {
         self.collections_cache.clear();
         self.collections_failed_at.clear();
+        self.collections_seq += 1;
+        self.collections_loading.clear();
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
             let (msg, ok) = match client.delete_collection(&id) {
                 Ok(()) => ("Collection deleted".to_string(), true),
                 Err(e) => (format!("Delete failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: false,
@@ -1183,6 +1529,7 @@ impl App {
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
+        let epoch = self.epoch;
         std::thread::spawn(move || {
             let (msg, ok) = match client.update_metadata(&key, &changes) {
                 Ok(()) => (
@@ -1192,6 +1539,7 @@ impl App {
                 Err(e) => (format!("Save failed: {e}"), false),
             };
             let _ = tx.send(Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload: true,
@@ -1204,16 +1552,21 @@ impl App {
 
     fn ensure_poster(&mut self, ctx: &egui::Context, thumb: Option<&str>) {
         let Some(thumb) = thumb else { return };
-        if self.posters.contains_key(thumb)
-            || self.poster_inflight.contains(thumb)
-            || self.poster_failed.contains(thumb)
-        {
+        let now = ctx.input(|i| i.time);
+        if let Some(expires) = self.poster_failed.get(thumb) {
+            if now < *expires {
+                return;
+            }
+            self.poster_failed.remove(thumb);
+        }
+        if self.posters.contains_key(thumb) || self.poster_inflight.contains(thumb) {
             return;
         }
         if self.poster_inflight.len() >= 4 {
             return; // lazy throttle: only fetch what is on screen
         }
         self.poster_inflight.insert(thumb.to_string());
+        let epoch = self.epoch;
         let client = self.client();
         let path = thumb.to_string();
         let key = thumb.to_string();
@@ -1221,7 +1574,11 @@ impl App {
         let wake = ctx.clone();
         std::thread::spawn(move || {
             let res = client.fetch_image(&path, 336, 504);
-            let _ = tx.send(Msg::Poster { thumb: key, res });
+            let _ = tx.send(Msg::Poster {
+                epoch,
+                thumb: key,
+                res,
+            });
             wake.request_repaint();
         });
         ctx.request_repaint();
@@ -1229,71 +1586,121 @@ impl App {
 
     fn handle(&mut self, msg: Msg, ctx: &egui::Context) {
         match msg {
-            Msg::Connected(Ok((info, sections))) => {
-                self.info = Some(info);
-                self.sections = sections;
-                self.status = Status::Ready;
-                self.config.token = Some(self.token.clone());
-                self.config.base = Some(self.base.clone());
-                self.config.signed_out = false;
-                save_config(&self.config);
-                let first = {
-                    let pick = self
-                        .sections
-                        .iter()
-                        .find(|s| {
-                            matches!(
-                                s.kind.as_deref(),
-                                Some("movie") | Some("show") | Some("artist") | Some("photo")
-                            )
-                        })
-                        .or_else(|| self.sections.first());
-                    pick.and_then(|s| {
-                        s.key
-                            .clone()
-                            .map(|k| (k, s.title.clone().unwrap_or_else(|| "Library".into())))
-                    })
-                };
-                if let Some((key, title)) = first {
-                    self.select_section(key, title);
+            Msg::Connected {
+                gen,
+                token,
+                base,
+                res,
+            } => {
+                if gen != self.conn_seq {
+                    return;
                 }
-                if let Some(rating_key) = self.autoplay.clone() {
-                    let client = self.client();
-                    spawn(ctx, &self.tx, move || client.item(&rating_key), Msg::AutoPlay);
-                }
-            }
-            Msg::Connected(Err(e)) => self.status = Status::Failed(e),
-            Msg::PinReady(Ok(pin)) => {
-                let url = auth::auth_url(&self.config.client_id, &pin.code);
-                self.signin = SignInState::Waiting {
-                    code: pin.code,
-                    url: url.clone(),
-                };
-                open_url(&url);
-            }
-            Msg::PinReady(Err(e)) => self.signin = SignInState::Error(e),
-            Msg::SignInDone(Ok((token, base))) => {
-                self.token = token;
-                self.base = base;
-                self.signin = SignInState::Idle;
-                self.connect();
-            }
-            Msg::SignInDone(Err(e)) => self.signin = SignInState::Error(e),
-            Msg::AutoPlay(Ok(Some(item))) => {
-                let part = item
-                    .media
-                    .first()
-                    .and_then(|media| media.parts.first())
-                    .and_then(|part| part.key.clone());
-                match part {
-                    Some(key) => self.start_play(item, key, ctx),
-                    None => self.toast("Autoplay: item has no playable part", ctx),
+                match res {
+                    Ok((info, sections)) => {
+                        self.info = Some(info);
+                        self.sections = sections;
+                        self.status = Status::Ready;
+                        self.config.token = Some(token.clone());
+                        self.config.base = Some(base.clone());
+                        self.config.signed_out = false;
+                        save_config(&self.config);
+                        let first = {
+                            let pick = self
+                                .sections
+                                .iter()
+                                .find(|s| {
+                                    matches!(
+                                        s.kind.as_deref(),
+                                        Some("movie")
+                                            | Some("show")
+                                            | Some("artist")
+                                            | Some("photo")
+                                    )
+                                })
+                                .or_else(|| self.sections.first());
+                            pick.and_then(|s| {
+                                s.key.clone().map(|k| {
+                                    (k, s.title.clone().unwrap_or_else(|| "Library".into()))
+                                })
+                            })
+                        };
+                        if let Some((key, title)) = first {
+                            self.select_section(key, title);
+                        }
+                        if let Some(rating_key) = self.autoplay.take() {
+                            self.play_seq += 1;
+                            let seq = self.play_seq;
+                            let client = Client::new(base, token);
+                            spawn(
+                                ctx,
+                                &self.tx,
+                                move || client.item(&rating_key),
+                                move |res| Msg::AutoPlay { seq, res },
+                            );
+                        }
+                    }
+                    Err(e) => self.status = Status::Failed(e),
                 }
             }
-            Msg::AutoPlay(Ok(None)) => self.toast("Autoplay: item not found", ctx),
-            Msg::AutoPlay(Err(e)) => self.toast(format!("Autoplay: {e}"), ctx),
-            Msg::PlayReady(Ok((item, part))) => self.start_play(item, part, ctx),
-            Msg::PlayReady(Err(e)) => self.toast(e, ctx),
+            Msg::PinReady(seq, res) => {
+                if seq != self.signin_seq {
+                    return;
+                }
+                match res {
+                    Ok(pin) => {
+                        let url = auth::auth_url(&self.config.client_id, &pin.code);
+                        self.signin = SignInState::Waiting {
+                            code: pin.code,
+                            url: url.clone(),
+                        };
+                        let _ = open_url(&url);
+                    }
+                    Err(e) => self.signin = SignInState::Error(e),
+                }
+            }
+            Msg::SignInDone(seq, res) => {
+                if seq != self.signin_seq {
+                    return;
+                }
+                match res {
+                    Ok((token, base)) => {
+                        self.token = token;
+                        self.base = base;
+                        self.signin = SignInState::Idle;
+                        self.connect();
+                    }
+                    Err(e) => self.signin = SignInState::Error(e),
+                }
+            }
+            Msg::AutoPlay { seq, res } => {
+                if seq != self.play_seq {
+                    return;
+                }
+                match res {
+                    Ok(Some(item)) => {
+                        let part = item
+                            .media
+                            .first()
+                            .and_then(|media| media.parts.first())
+                            .and_then(|part| part.key.clone());
+                        match part {
+                            Some(key) => self.start_play(item, key, ctx),
+                            None => self.toast("Autoplay: item has no playable part", ctx),
+                        }
+                    }
+                    Ok(None) => self.toast("Autoplay: item not found", ctx),
+                    Err(e) => self.toast(format!("Autoplay: {e}"), ctx),
+                }
+            }
+            Msg::PlayReady { seq, res } => {
+                if seq != self.play_seq {
+                    return;
+                }
+                match res {
+                    Ok((item, part)) => self.start_play(item, part, ctx),
+                    Err(e) => self.toast(e, ctx),
+                }
+            }
             Msg::Items { key, req, res } => {
                 let mut err = None;
                 if let Some(frame) = self.nav.last_mut() {
@@ -1309,72 +1716,121 @@ impl App {
                     self.toast(e, ctx);
                 }
             }
-            Msg::Deck { section, res } => {
+            Msg::Deck { section, req, res } => {
                 if let Some(frame) = self.nav.last_mut() {
-                    if frame.key == section && frame.kind == FrameKind::Section {
+                    if frame.key == section && frame.req == req && frame.kind == FrameKind::Section
+                    {
                         frame.deck = res.unwrap_or_default();
                     }
                 }
             }
-            Msg::Sessions(Ok(list)) => {
-                self.sessions_loading = false;
-                self.sessions = list;
-                self.sessions_at = ctx.input(|i| i.time);
-                self.dash_err = None;
-            }
-            Msg::Sessions(Err(e)) => {
-                self.sessions_loading = false;
-                self.sessions_at = ctx.input(|i| i.time);
-                self.dash_err = Some(e);
-            }
-            Msg::Recent(Ok(list)) => {
-                self.recent_loading = false;
-                self.recent = list;
-            }
-            Msg::Recent(Err(e)) => {
-                self.recent_loading = false;
-                self.dash_err = Some(e);
-            }
-            Msg::Command { label, res } => match res {
-                Ok(()) => {
-                    self.toast(label, ctx);
-                    self.sessions_at = 0.0;
+            Msg::Sessions { epoch, res } => {
+                if epoch != self.epoch {
+                    return;
                 }
-                Err(e) => self.toast(format!("Remote command failed: {e}"), ctx),
-            },
-            Msg::Prefs(Ok(list)) => {
-                self.prefs_loading = false;
-                self.prefs_loaded = true;
-                self.prefs = list;
-                self.prefs_edits.clear();
+                match res {
+                    Ok(list) => {
+                        self.sessions_loading = false;
+                        self.sessions = list;
+                        self.sessions_at = ctx.input(|i| i.time);
+                        self.dash_err = None;
+                    }
+                    Err(e) => {
+                        self.sessions_loading = false;
+                        self.sessions_at = ctx.input(|i| i.time);
+                        self.dash_err = Some(e);
+                    }
+                }
             }
-            Msg::Prefs(Err(e)) => {
-                self.prefs_loading = false;
-                self.prefs_loaded = true;
-                self.prefs_err = Some(e);
+            Msg::Recent { epoch, res } => {
+                if epoch != self.epoch {
+                    return;
+                }
+                match res {
+                    Ok(list) => {
+                        self.recent_loading = false;
+                        self.recent = list;
+                    }
+                    Err(e) => {
+                        self.recent_loading = false;
+                        self.dash_err = Some(e);
+                    }
+                }
+            }
+            Msg::Command { epoch, label, res } => {
+                if epoch != self.epoch {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        self.toast(label, ctx);
+                        self.sessions_at = 0.0;
+                    }
+                    Err(e) => self.toast(format!("Remote command failed: {e}"), ctx),
+                }
+            }
+            Msg::Prefs { epoch, res } => {
+                if epoch != self.epoch {
+                    return;
+                }
+                match res {
+                    Ok(list) => {
+                        self.prefs_loading = false;
+                        self.prefs_loaded = true;
+                        // Keep only edits that still differ from the refreshed
+                        // server values; drop ones already saved by this load.
+                        let mut edits = std::mem::take(&mut self.prefs_edits);
+                        edits.retain(|id, value| {
+                            list.iter()
+                                .find(|p| p.id.as_deref() == Some(id.as_str()))
+                                .map(|p| p.val() != *value)
+                                .unwrap_or(false)
+                        });
+                        self.prefs_edits = edits;
+                        self.prefs = list;
+                    }
+                    Err(e) => {
+                        self.prefs_loading = false;
+                        self.prefs_loaded = true;
+                        self.prefs_err = Some(e);
+                    }
+                }
             }
             Msg::AdminFx {
+                epoch,
                 msg,
-                ok,
                 reload_prefs,
             } => {
+                if epoch != self.epoch {
+                    return;
+                }
                 self.toast(msg, ctx);
-                if ok && reload_prefs {
+                if reload_prefs {
                     self.prefs_loaded = false;
                 }
             }
-            Msg::PlaylistCache(Ok(list)) => {
-                self.playlists_loading = false;
-                self.playlists_loaded = true;
-                self.playlists_failed_at = 0.0;
-                self.playlists_cache = list;
+            Msg::PlaylistCache { seq, res } => {
+                if seq != self.playlist_seq {
+                    return;
+                }
+                match res {
+                    Ok(list) => {
+                        self.playlists_loading = false;
+                        self.playlists_loaded = true;
+                        self.playlists_failed_at = 0.0;
+                        self.playlists_cache = list;
+                    }
+                    Err(e) => {
+                        self.playlists_loading = false;
+                        self.playlists_failed_at = ctx.input(|i| i.time) + 10.0;
+                        self.toast(format!("Playlists: {e}"), ctx);
+                    }
+                }
             }
-            Msg::PlaylistCache(Err(e)) => {
-                self.playlists_loading = false;
-                self.playlists_failed_at = ctx.input(|i| i.time) + 10.0;
-                self.toast(format!("Playlists: {e}"), ctx);
-            }
-            Msg::CollectionCache { section, res } => {
+            Msg::CollectionCache { seq, section, res } => {
+                if seq != self.collections_seq {
+                    return;
+                }
                 self.collections_loading.remove(&section);
                 match res {
                     Ok(list) => {
@@ -1389,11 +1845,15 @@ impl App {
                 }
             }
             Msg::Done {
+                epoch,
                 msg,
                 ok,
                 reload,
                 pop,
             } => {
+                if epoch != self.epoch {
+                    return;
+                }
                 self.toast(msg, ctx);
                 if ok {
                     if pop {
@@ -1408,7 +1868,10 @@ impl App {
                     }
                 }
             }
-            Msg::Search(res) => {
+            Msg::Search { seq, res } => {
+                if seq != self.search_seq {
+                    return;
+                }
                 self.search_loading = false;
                 match res {
                     Ok(items) => self.search_results = Some(items),
@@ -1425,7 +1888,10 @@ impl App {
                     Err(e) => self.toast(e, ctx),
                 }
             }
-            Msg::Poster { thumb, res } => {
+            Msg::Poster { epoch, thumb, res } => {
+                if epoch != self.epoch {
+                    return;
+                }
                 self.poster_inflight.remove(&thumb);
                 match res {
                     Ok(img) => {
@@ -1434,8 +1900,7 @@ impl App {
                             &img.rgba,
                         );
                         let name = thumb.clone();
-                        let tex =
-                            ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+                        let tex = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
                         // FIFO-evict the oldest texture instead of clearing the
                         // whole cache (clear-all caused repeated refetch storms).
                         if let Some(pos) = self.poster_order.iter().position(|k| k == &thumb) {
@@ -1451,7 +1916,8 @@ impl App {
                         }
                     }
                     Err(_) => {
-                        self.poster_failed.insert(thumb);
+                        self.poster_failed
+                            .insert(thumb, ctx.input(|i| i.time) + 30.0);
                     }
                 }
             }
@@ -1500,6 +1966,7 @@ impl App {
     }
 
     fn start_play(&mut self, item: Item, part_key: String, ctx: &egui::Context) {
+        self.play_seq += 1;
         if !self.player.available() {
             self.toast(
                 "mpv not found — install it with: winget install mpv-player.mpv-CI.MSVC",
@@ -1531,6 +1998,8 @@ impl App {
         let Some(key) = item.rating_key.clone() else {
             return;
         };
+        self.play_seq += 1;
+        let seq = self.play_seq;
         let client = self.client();
         let tx = self.tx.clone();
         let wake = self.ctx.clone();
@@ -1568,7 +2037,7 @@ impl App {
                 }
                 _ => Err("This item is not playable".to_string()),
             };
-            let _ = tx.send(Msg::PlayReady(result));
+            let _ = tx.send(Msg::PlayReady { seq, res: result });
             wake.request_repaint();
         });
         self.toast("Looking for a playable track…", ctx);
@@ -1590,6 +2059,7 @@ impl App {
     }
 
     fn stop_and_leave_player(&mut self) {
+        self.play_seq += 1;
         self.player.stop();
         self.player.hide();
         self.player_menu = None;
@@ -1603,11 +2073,20 @@ impl App {
             .as_ref()
             .and_then(|i| i.machine_identifier.clone())
             .unwrap_or_default();
+        if machine.is_empty() {
+            self.toast("Missing server machine identifier", ctx);
+            return;
+        }
         let url = format!(
-            "https://app.plex.tv/desktop/#!/server/{machine}/details?key=%2Flibrary%2Fmetadata%2F{rating_key}"
+            "https://app.plex.tv/desktop/#!/server/{}/details?key=%2Flibrary%2Fmetadata%2F{}",
+            percent_encode(&machine),
+            percent_encode(rating_key)
         );
-        let _ = Command::new("cmd").args(["/C", "start", "", &url]).spawn();
-        self.toast("Opened in Plex Web", ctx);
+        if open_url(&url) {
+            self.toast("Opened in Plex Web", ctx);
+        } else {
+            self.toast("Could not open Plex Web", ctx);
+        }
     }
 }
 
@@ -1639,71 +2118,62 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
                             ui.painter().circle_filled(rect.center(), 3.5, dot);
                             ui.label(egui::RichText::new(text).size(10.5).color(theme::MUTED));
                         });
 
                     if let Some(info) = &self.info {
-                        let name = info
-                            .friendly_name
-                            .clone()
-                            .unwrap_or_else(|| "Plex".into());
+                        let name = info.friendly_name.clone().unwrap_or_else(|| "Plex".into());
                         let ver = info.version.clone().unwrap_or_default();
                         ui.label(theme::muted(format!("{name} · v{ver}"), 11.0));
                     }
 
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new("↻").size(15.0))
-                                        .frame(false),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("↻").size(15.0)).frame(false),
+                            )
+                            .on_hover_text("Reconnect and refresh")
+                            .clicked()
+                        {
+                            self.connect();
+                        }
+
+                        let search = egui::Frame::NONE
+                            .fill(theme::ELEVATED)
+                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.search)
+                                        .frame(false)
+                                        .hint_text("Search library…")
+                                        .desired_width(200.0),
                                 )
-                                .on_hover_text("Reconnect and refresh")
+                            })
+                            .inner;
+
+                        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.run_search();
+                        }
+
+                        if ui.add(theme::primary("Search")).clicked() {
+                            self.run_search();
+                        }
+
+                        if (self.search_results.is_some() || !self.search.is_empty())
+                            && ui
+                                .add(egui::Button::new("✕").frame(false))
+                                .on_hover_text("Clear search")
                                 .clicked()
-                            {
-                                self.connect();
-                            }
-
-                            let search = egui::Frame::NONE
-                                .fill(theme::ELEVATED)
-                                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.search)
-                                            .frame(false)
-                                            .hint_text("Search library…")
-                                            .desired_width(200.0),
-                                    )
-                                })
-                                .inner;
-
-                            if search.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                self.run_search();
-                            }
-
-                            if ui.add(theme::primary("Search")).clicked() {
-                                self.run_search();
-                            }
-
-                            if (self.search_results.is_some() || !self.search.is_empty())
-                                && ui
-                                    .add(egui::Button::new("✕").frame(false))
-                                    .on_hover_text("Clear search")
-                                    .clicked()
-                            {
-                                self.search.clear();
-                                self.search_results = None;
-                            }
-                        },
-                    );
+                        {
+                            self.search.clear();
+                            self.search_results = None;
+                        }
+                    });
                 });
             });
     }
@@ -1753,12 +2223,7 @@ impl App {
                     self.select_playlists();
                 }
 
-                if theme::nav_item(
-                    ui,
-                    matches!(self.screen, Screen::Admin),
-                    "⚙",
-                    "Server",
-                ) {
+                if theme::nav_item(ui, matches!(self.screen, Screen::Admin), "⚙", "Server") {
                     self.screen = Screen::Admin;
                 }
 
@@ -1778,10 +2243,7 @@ impl App {
                         Some("photo") => "▣",
                         _ => "•",
                     };
-                    let title = section
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "Untitled".into());
+                    let title = section.title.clone().unwrap_or_else(|| "Untitled".into());
                     let selected = match (&current, &section.key) {
                         (Some(a), Some(b)) => a == b,
                         _ => false,
@@ -1808,10 +2270,7 @@ impl App {
                         sign_out = true;
                     }
                     if let Some(info) = &self.info {
-                        let name = info
-                            .friendly_name
-                            .clone()
-                            .unwrap_or_else(|| "Plex".into());
+                        let name = info.friendly_name.clone().unwrap_or_else(|| "Plex".into());
                         let ver = info.version.clone().unwrap_or_default();
                         ui.label(theme::muted(format!("{name} · v{ver}"), 10.0));
                     }
@@ -1867,9 +2326,7 @@ impl App {
                                 ui.add_space(6.0);
                                 ui.label(theme::muted("1. Open this link:", 11.0));
                                 ui.add(egui::Label::new(
-                                    egui::RichText::new(url.as_str())
-                                        .size(10.5)
-                                        .monospace(),
+                                    egui::RichText::new(url.as_str()).size(10.5).monospace(),
                                 ));
                                 if ui.button("Copy link").clicked() {
                                     ui.ctx().copy_text(url.clone());
@@ -2032,73 +2489,51 @@ impl App {
                     }
 
                     if is_root {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.menu_button(
-                                    format!("Sort: {}", SORTS[sort_idx].0),
-                                    |ui| {
-                                        for (idx, (label, _)) in SORTS.iter().enumerate() {
-                                            if ui
-                                                .selectable_label(idx == sort_idx, *label)
-                                                .clicked()
-                                            {
-                                                pick_sort = Some(idx);
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    },
-                                );
-                                if ui
-                                    .button("Collections")
-                                    .on_hover_text("Browse collections in this library")
-                                    .clicked()
-                                {
-                                    open_collections =
-                                        Some((frame_key.clone(), frame_title.clone()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button(format!("Sort: {}", SORTS[sort_idx].0), |ui| {
+                                for (idx, (label, _)) in SORTS.iter().enumerate() {
+                                    if ui.selectable_label(idx == sort_idx, *label).clicked() {
+                                        pick_sort = Some(idx);
+                                        ui.close_menu();
+                                    }
                                 }
-                            },
-                        );
+                            });
+                            if ui
+                                .button("Collections")
+                                .on_hover_text("Browse collections in this library")
+                                .clicked()
+                            {
+                                open_collections = Some((frame_key.clone(), frame_title.clone()));
+                            }
+                        });
                     } else if frame_kind == FrameKind::CollectionList {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button("＋ New collection").clicked() {
-                                    let plex_type = self
-                                        .sections
-                                        .iter()
-                                        .find(|s| {
-                                            s.key.as_deref() == Some(frame_key.as_str())
-                                        })
-                                        .and_then(|s| match s.kind.as_deref() {
-                                            Some("movie") => Some(1u8),
-                                            Some("show") => Some(2u8),
-                                            Some("artist") => Some(8u8),
-                                            Some("photo") => Some(13u8),
-                                            _ => None,
-                                        })
-                                        .unwrap_or(1u8);
-                                    new_collection_req =
-                                        Some((frame_key.clone(), plex_type));
-                                }
-                            },
-                        );
-                    } else if matches!(
-                        frame_kind,
-                        FrameKind::Playlist | FrameKind::Collection
-                    ) {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button("🗑 Delete").clicked() {
-                                    ask_delete = Some((
-                                        frame_kind == FrameKind::Playlist,
-                                        frame_key.clone(),
-                                        frame_title.clone(),
-                                    ));
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("＋ New collection").clicked() {
+                                let plex_type = self
+                                    .sections
+                                    .iter()
+                                    .find(|s| s.key.as_deref() == Some(frame_key.as_str()))
+                                    .and_then(|s| match s.kind.as_deref() {
+                                        Some("movie") => Some(1u8),
+                                        Some("show") => Some(2u8),
+                                        Some("artist") => Some(8u8),
+                                        Some("photo") => Some(13u8),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(1u8);
+                                new_collection_req = Some((frame_key.clone(), plex_type));
+                            }
+                        });
+                    } else if matches!(frame_kind, FrameKind::Playlist | FrameKind::Collection) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("🗑 Delete").clicked() {
+                                ask_delete = Some((
+                                    frame_kind == FrameKind::Playlist,
+                                    frame_key.clone(),
+                                    frame_title.clone(),
+                                ));
+                            }
+                        });
                     }
                 }
             });
@@ -2106,45 +2541,77 @@ impl App {
 
             // Continue-watching rail stays above the grid so the grid can be virtualized.
             // It hides while the grid is scrolled down and returns at the top.
-            if !deck.is_empty() && !searching && !self.deck_hidden {
-                ui.horizontal(|ui| {
-                    let chevron = if self.deck_collapsed { "▸" } else { "▾" };
-                    let title = format!("{chevron}  CONTINUE WATCHING");
-                    let response = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(title).size(10.5).color(theme::MUTED),
-                        )
-                        .frame(false),
-                    );
-                    if response.clicked() {
-                        self.deck_collapsed = !self.deck_collapsed;
-                    }
-                    ui.label(theme::muted(
-                        format!("{} in progress", deck.len()),
-                        10.0,
-                    ));
-                });
-
-                if !self.deck_collapsed {
-                    ui.add_space(2.0);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("continue_watching")
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for it in &deck {
-                                    if self.draw_card(ui, it) {
-                                        clicked = Some(it.clone());
-                                    }
-                                }
-                            });
-                        });
-                    ui.add_space(10.0);
+            // Collapse/expand animates over ~320ms (smoothstep) instead of snapping.
+            if !deck.is_empty() && !searching {
+                let now = ui.ctx().input(|i| i.time);
+                let target = if self.deck_collapsed || self.deck_hidden {
+                    0.0
+                } else {
+                    1.0
+                };
+                let dt = (now - self.deck_anim_at).clamp(0.0, 0.1);
+                self.deck_anim_at = now;
+                if self.deck_open < target {
+                    self.deck_open = (self.deck_open + (dt / 0.32) as f32).min(target);
+                } else if self.deck_open > target {
+                    self.deck_open = (self.deck_open - (dt / 0.32) as f32).max(target);
                 }
-                ui.separator();
-                ui.add_space(8.0);
+                if (self.deck_open - target).abs() > 0.001 {
+                    ui.ctx().request_repaint();
+                }
+                let eased = {
+                    let t = self.deck_open.clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                // Hidden by scrolling: once fully closed, skip the whole rail
+                // so the grid gets the full height.
+                if !self.deck_hidden || eased > 0.0 {
+                    ui.horizontal(|ui| {
+                        let chevron = if self.deck_open > 0.5 { "▾" } else { "▸" };
+                        let title = format!("{chevron}  CONTINUE WATCHING");
+                        let response = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(title).size(10.5).color(theme::MUTED),
+                            )
+                            .frame(false),
+                        );
+                        if response.clicked() {
+                            self.deck_collapsed = !self.deck_collapsed;
+                        }
+                        ui.label(theme::muted(format!("{} in progress", deck.len()), 10.0));
+                    });
+
+                    if eased > 0.02 {
+                        ui.add_space(2.0);
+                        let rail_h = (POSTER_H + 56.0) * eased;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), rail_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_clip_rect(ui.max_rect());
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("continue_watching")
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            for it in &deck {
+                                                if self.draw_card(ui, it) {
+                                                    clicked = Some(it.clone());
+                                                }
+                                            }
+                                        });
+                                    });
+                            },
+                        );
+                        ui.add_space(10.0 * eased);
+                    }
+                    if !self.deck_hidden || eased > 0.02 {
+                        ui.separator();
+                        ui.add_space(8.0);
+                    }
+                }
             }
 
             if items.is_empty() {
@@ -2178,13 +2645,11 @@ impl App {
 
             // Virtualize: only lay out (and fetch posters for) the visible rows.
             let row_height = POSTER_H + 56.0;
-            let total_rows = (items.len() + cols - 1) / cols;
+            let total_rows = items.len().div_ceil(cols);
             ui.spacing_mut().item_spacing.y = GAP;
             let scroll = egui::ScrollArea::vertical()
                 .id_salt(("browse_grid", frame_key.as_str()))
-                .scroll_bar_visibility(
-                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                )
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
                 .show_rows(ui, row_height, total_rows, |ui, row_range| {
                     for row_idx in row_range {
@@ -2255,14 +2720,13 @@ impl App {
 
                 let failed = thumb
                     .as_deref()
-                    .map(|key| self.poster_failed.contains(key))
+                    .map(|key| self.poster_failed.contains_key(key))
                     .unwrap_or(false);
                 let texture = thumb.as_deref().and_then(|key| self.posters.get(key));
                 let response = match texture {
                     Some(texture) => theme::artwork(ui, texture, size),
                     None => {
-                        let (rect, response) =
-                            ui.allocate_exact_size(size, egui::Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                         ui.painter().rect_filled(
                             rect,
                             egui::CornerRadius::same(7),
@@ -2271,7 +2735,11 @@ impl App {
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            if failed || thumb.is_none() { "no art" } else { "loading" },
+                            if failed || thumb.is_none() {
+                                "no art"
+                            } else {
+                                "loading"
+                            },
                             egui::FontId::proportional(11.0),
                             theme::MUTED,
                         );
@@ -2317,18 +2785,12 @@ impl App {
                     }
                     if let Some(summary) = &it.summary {
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(summary)
-                                .size(12.0)
-                                .color(theme::TEXT),
-                        );
+                        ui.label(egui::RichText::new(summary).size(12.0).color(theme::TEXT));
                     }
                 });
 
                 ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(theme::heading(it.display_title(), 12.5)).truncate(),
-                );
+                ui.add(egui::Label::new(theme::heading(it.display_title(), 12.5)).truncate());
                 let sub = if matches!(it.kind.as_deref(), Some("episode") | Some("track")) {
                     it.subtitle().or_else(|| card_meta(it))
                 } else {
@@ -2393,9 +2855,7 @@ impl App {
 
                 egui::ScrollArea::vertical()
                     .id_salt("detail_body")
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let art = item.art.clone().or_else(|| item.poster_path());
@@ -2412,8 +2872,7 @@ impl App {
                                     (rect, theme::cover_uv(tex, rect.size()))
                                 } else {
                                     // Poster fallback: letterbox instead of stretching.
-                                    let scale = (rect.width() / tex.x)
-                                        .min(rect.height() / tex.y);
+                                    let scale = (rect.width() / tex.x).min(rect.height() / tex.y);
                                     let draw =
                                         egui::Rect::from_center_size(rect.center(), tex * scale);
                                     (
@@ -2424,7 +2883,8 @@ impl App {
                                         ),
                                     )
                                 };
-                                ui.painter().image(t.id(), draw_rect, uv, egui::Color32::WHITE);
+                                ui.painter()
+                                    .image(t.id(), draw_rect, uv, egui::Color32::WHITE);
                             }
                             ui.add_space(8.0);
                         }
@@ -2456,9 +2916,7 @@ impl App {
                             });
                         }
                         if let Some(c) = item.child_count.or(item.leaf_count) {
-                            ui.label(
-                                egui::RichText::new(format!("{c} items")).weak().size(12.0),
-                            );
+                            ui.label(egui::RichText::new(format!("{c} items")).weak().size(12.0));
                         }
 
                         if let Some(p) = item.progress() {
@@ -2503,14 +2961,11 @@ impl App {
                                         ui.label("No playlists yet.");
                                     } else {
                                         for p in playlists_cache.iter().take(20) {
-                                            let name =
-                                                p.title.clone().unwrap_or_default();
+                                            let name = p.title.clone().unwrap_or_default();
                                             if ui.button(name).clicked() {
                                                 add_playlist = Some((
                                                     p.rating_key.clone().unwrap_or_default(),
-                                                    item.rating_key
-                                                        .clone()
-                                                        .unwrap_or_default(),
+                                                    item.rating_key.clone().unwrap_or_default(),
                                                 ));
                                                 ui.close_menu();
                                             }
@@ -2524,32 +2979,25 @@ impl App {
                                 });
 
                                 if let Some(section) = item.library_section_id.clone() {
-                                    ui.menu_button("＋ Collection", |ui| {
-                                        match collections_cache.get(&section) {
-                                            None => {
-                                                want_collections = Some(section.clone());
-                                                ui.label("Loading…");
+                                    ui.menu_button("＋ Collection", |ui| match collections_cache
+                                        .get(&section)
+                                    {
+                                        None => {
+                                            want_collections = Some(section.clone());
+                                            ui.label("Loading…");
+                                        }
+                                        Some(list) => {
+                                            if list.is_empty() {
+                                                ui.label("No collections in this library.");
                                             }
-                                            Some(list) => {
-                                                if list.is_empty() {
-                                                    ui.label(
-                                                        "No collections in this library.",
-                                                    );
-                                                }
-                                                for c in list.iter().take(20) {
-                                                    let name =
-                                                        c.title.clone().unwrap_or_default();
-                                                    if ui.button(name).clicked() {
-                                                        add_collection = Some((
-                                                            c.rating_key
-                                                                .clone()
-                                                                .unwrap_or_default(),
-                                                            item.rating_key
-                                                                .clone()
-                                                                .unwrap_or_default(),
-                                                        ));
-                                                        ui.close_menu();
-                                                    }
+                                            for c in list.iter().take(20) {
+                                                let name = c.title.clone().unwrap_or_default();
+                                                if ui.button(name).clicked() {
+                                                    add_collection = Some((
+                                                        c.rating_key.clone().unwrap_or_default(),
+                                                        item.rating_key.clone().unwrap_or_default(),
+                                                    ));
+                                                    ui.close_menu();
                                                 }
                                             }
                                         }
@@ -2582,14 +3030,11 @@ impl App {
                             });
                         }
 
-                        let part = item
-                            .media
-                            .first()
-                            .and_then(|m| m.parts.first())
-                            .cloned();
+                        let part = item.media.first().and_then(|m| m.parts.first()).cloned();
 
                         if let Some(part) = part {
-                            ui.add_space(10.0);                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.separator();
                             ui.add_space(6.0);
                             let mut info = Vec::new();
                             if let Some(m) = item.media.first() {
@@ -2605,20 +3050,15 @@ impl App {
                             }
                             if !info.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "Media · {}",
-                                        info.join(" · ")
-                                    ))
-                                    .weak()
-                                    .size(11.0),
+                                    egui::RichText::new(format!("Media · {}", info.join(" · ")))
+                                        .weak()
+                                        .size(11.0),
                                 );
                             }
                             if let Some(f) = &part.file {
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(f).weak().size(10.0),
-                                    )
-                                    .truncate(),
+                                    egui::Label::new(egui::RichText::new(f).weak().size(10.0))
+                                        .truncate(),
                                 );
                             }
 
@@ -2630,21 +3070,15 @@ impl App {
                                     "▶  Play (mpv missing)"
                                 };
                                 if ui
-                                    .add_sized(
-                                        [ui.available_width(), 38.0],
-                                        theme::primary(label),
-                                    )
+                                    .add_sized([ui.available_width(), 38.0], theme::primary(label))
                                     .clicked()
                                 {
-                                    play_request =
-                                        Some((item.clone(), key.clone()));
+                                    play_request = Some((item.clone(), key.clone()));
                                 }
                                 ui.add_space(4.0);
                                 if ui
                                     .button("Copy stream URL")
-                                    .on_hover_text(
-                                        "Direct-play URL for VLC / mpv / ffplay",
-                                    )
+                                    .on_hover_text("Direct-play URL for VLC / mpv / ffplay")
                                     .clicked()
                                 {
                                     ui.ctx().copy_text(self.stream_url(&key));
@@ -2669,10 +3103,7 @@ impl App {
                                 "▶  Play artist"
                             };
                             if ui
-                                .add_sized(
-                                    [ui.available_width(), 38.0],
-                                    theme::primary(label),
-                                )
+                                .add_sized([ui.available_width(), 38.0], theme::primary(label))
                                 .clicked()
                             {
                                 play_container = Some(item.clone());
@@ -2735,9 +3166,7 @@ impl App {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("dashboard")
-                .scroll_bar_visibility(
-                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                )
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(4.0);
@@ -2753,18 +3182,15 @@ impl App {
                                     .size(12.0),
                             );
                         }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button("⟳ Refresh").clicked() {
-                                    refresh = true;
-                                }
-                                ui.checkbox(&mut self.auto_refresh, "Auto-refresh");
-                                if self.sessions_loading || self.recent_loading {
-                                    ui.spinner();
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("⟳ Refresh").clicked() {
+                                refresh = true;
+                            }
+                            ui.checkbox(&mut self.auto_refresh, "Auto-refresh");
+                            if self.sessions_loading || self.recent_loading {
+                                ui.spinner();
+                            }
+                        });
                     });
 
                     ui.add_space(8.0);
@@ -2805,7 +3231,10 @@ impl App {
                         ),
                         (
                             "MEMORY",
-                            format!("{:.0} MB", latest.map(|sample| sample.mem_mb).unwrap_or(0.0)),
+                            format!(
+                                "{:.0} MB",
+                                latest.map(|sample| sample.mem_mb).unwrap_or(0.0)
+                            ),
                             self.stats_history.mem(stat_now, 120.0),
                             theme::WARNING,
                         ),
@@ -2834,9 +3263,7 @@ impl App {
                     ui.label(egui::RichText::new("NOW PLAYING").size(11.0).weak());
                     ui.add_space(4.0);
                     if sessions.is_empty() {
-                        ui.label(
-                            egui::RichText::new("Nothing is playing right now.").weak(),
-                        );
+                        ui.label(egui::RichText::new("Nothing is playing right now.").weak());
                         ui.label(
                             egui::RichText::new(
                                 "Start playback on any Plex client and it will show up here.",
@@ -2868,14 +3295,14 @@ impl App {
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                             )
                             .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for it in &recent {
-                                    if self.draw_card(ui, it) {
-                                        pick = Some(it.clone());
+                                ui.horizontal(|ui| {
+                                    for it in &recent {
+                                        if self.draw_card(ui, it) {
+                                            pick = Some(it.clone());
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
                     }
                     ui.add_space(16.0);
                 });
@@ -2909,15 +3336,12 @@ impl App {
                     if let Some(p) = art.as_deref() {
                         self.ensure_poster(ui.ctx(), Some(p));
                     }
-                    let (rect, _) = ui
-                        .allocate_exact_size(egui::vec2(104.0, 156.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(104.0, 156.0), egui::Sense::hover());
                     match art.as_deref().and_then(|k| self.posters.get(k)) {
                         Some(t) => {
                             let [tw, th] = t.size();
-                            let uv = theme::cover_uv(
-                                egui::vec2(tw as f32, th as f32),
-                                rect.size(),
-                            );
+                            let uv = theme::cover_uv(egui::vec2(tw as f32, th as f32), rect.size());
                             ui.painter().image(t.id(), rect, uv, egui::Color32::WHITE);
                         }
                         None => {
@@ -2963,18 +3387,11 @@ impl App {
                         ui.horizontal(|ui| {
                             let state = s.player.state.clone().unwrap_or_default();
                             let (label, color) = match state.as_str() {
-                                "playing" => {
-                                    ("PLAYING", egui::Color32::from_rgb(80, 200, 120))
-                                }
-                                "paused" => {
-                                    ("PAUSED", egui::Color32::from_rgb(230, 180, 60))
-                                }
+                                "playing" => ("PLAYING", egui::Color32::from_rgb(80, 200, 120)),
+                                "paused" => ("PAUSED", egui::Color32::from_rgb(230, 180, 60)),
                                 _ => ("IDLE", egui::Color32::GRAY),
                             };
-                            ui.colored_label(
-                                color,
-                                egui::RichText::new(label).size(10.5).strong(),
-                            );
+                            ui.colored_label(color, egui::RichText::new(label).size(10.5).strong());
                             if let Some(bw) = s.session.bandwidth {
                                 ui.label(egui::RichText::new(fmt_bw(bw)).weak().size(11.0));
                             }
@@ -2989,9 +3406,7 @@ impl App {
                                     egui::RichText::new("TRANSCODE").size(10.5).strong(),
                                 );
                             } else if !decision.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("DIRECT PLAY").weak().size(10.5),
-                                );
+                                ui.label(egui::RichText::new("DIRECT PLAY").weak().size(10.5));
                             }
                             if let Some(loc) = &s.session.location {
                                 ui.label(egui::RichText::new(loc.clone()).weak().size(10.5));
@@ -3006,11 +3421,7 @@ impl App {
                             ui.add(
                                 egui::ProgressBar::new(p)
                                     .desired_width(ui.available_width().min(560.0))
-                                    .text(format!(
-                                        "{} / {}",
-                                        fmt_duration(off),
-                                        fmt_duration(dur)
-                                    )),
+                                    .text(format!("{} / {}", fmt_duration(off), fmt_duration(dur))),
                             );
                         }
 
@@ -3053,11 +3464,7 @@ impl App {
                                 } else {
                                     off + 30_000
                                 };
-                                *command = Some((
-                                    "seekTo".into(),
-                                    sid.clone(),
-                                    Some(target),
-                                ));
+                                *command = Some(("seekTo".into(), sid.clone(), Some(target)));
                             }
                         });
                     });
@@ -3516,9 +3923,8 @@ impl App {
                                     }
                                 }
                                 PlayerMenu::Subs => {
-                                    let none_selected = !tracks
-                                        .iter()
-                                        .any(|t| t.kind == "sub" && t.selected);
+                                    let none_selected =
+                                        !tracks.iter().any(|t| t.kind == "sub" && t.selected);
                                     if ui.selectable_label(none_selected, "Off").clicked() {
                                         subtitle = Some("no".to_string());
                                         self.player_menu = None;
@@ -3597,10 +4003,18 @@ impl App {
             self.set_quality(option, ctx);
         }
         if replay {
-            self.player.ended = false;
-            self.player.error = None;
-            self.player.seek_abs(0.0);
-            self.player.set_paused(false);
+            if !self.playing_rk.is_empty() && !self.playing_part.is_empty() {
+                let rating_key = self.playing_rk.clone();
+                let part_key = self.playing_part.clone();
+                let url = self.play_url(&rating_key, &part_key);
+                self.player.load(&url, 0.0);
+                self.player.set_paused(false);
+            } else {
+                self.player.ended = false;
+                self.player.error = None;
+                self.player.seek_abs(0.0);
+                self.player.set_paused(false);
+            }
         }
     }
 
@@ -3622,8 +4036,7 @@ impl App {
                             );
                         } else {
                             ui.add(
-                                egui::TextEdit::singleline(current)
-                                    .desired_width(f32::INFINITY),
+                                egui::TextEdit::singleline(current).desired_width(f32::INFINITY),
                             );
                         }
                         ui.add_space(2.0);
@@ -3663,9 +4076,7 @@ impl App {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label("Playlist name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut title).desired_width(300.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut title).desired_width(300.0));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Create & add").clicked() {
@@ -3691,9 +4102,7 @@ impl App {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label("Collection name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut title).desired_width(300.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut title).desired_width(300.0));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
@@ -3714,7 +4123,11 @@ impl App {
         if let Some(pd) = self.pending_delete.take() {
             let mut remove = false;
             let mut cancel = false;
-            let noun = if pd.playlist { "playlist" } else { "collection" };
+            let noun = if pd.playlist {
+                "playlist"
+            } else {
+                "collection"
+            };
             egui::Window::new(format!("Delete {noun}?"))
                 .collapsible(false)
                 .resizable(false)
@@ -3871,10 +4284,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
         }
 
-        if matches!(self.screen, Screen::Admin)
-            && !self.prefs_loaded
-            && !self.prefs_loading
-        {
+        if matches!(self.screen, Screen::Admin) && !self.prefs_loaded && !self.prefs_loading {
             self.load_prefs();
         }
 
@@ -4047,5 +4457,46 @@ fn detect_local_token() -> Option<String> {
         None
     } else {
         Some(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(fmt_duration(3_661_000), "1h 01m");
+        assert_eq!(fmt_duration(61_000), "1m");
+        assert_eq!(fmt_duration(5_000), "5s");
+    }
+
+    #[test]
+    fn clock_formatting() {
+        assert_eq!(fmt_clock(3661.0), "1:01:01");
+        assert_eq!(fmt_clock(61.0), "1:01");
+        assert_eq!(fmt_clock(-5.0), "0:00");
+    }
+
+    #[test]
+    fn bandwidth_formatting() {
+        assert_eq!(fmt_bw(500), "500 kbps");
+        assert_eq!(fmt_bw(1500), "1.5 Mbps");
+    }
+
+    #[test]
+    fn dirty_changes_only_reports_differences() {
+        let prefs = vec![Pref {
+            id: Some("a".into()),
+            value: Some("1".into()),
+            ..Default::default()
+        }];
+        let mut edits = HashMap::new();
+        edits.insert("a".to_string(), "1".to_string());
+        edits.insert("b".to_string(), "2".to_string());
+        assert_eq!(
+            dirty_changes(&prefs, &edits),
+            vec![("b".to_string(), "2".to_string())]
+        );
     }
 }
