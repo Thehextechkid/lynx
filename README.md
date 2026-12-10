@@ -59,7 +59,8 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
   - `Esc` or ← Back stops playback and returns to the library.
   - **Copy stream URL** remains available for external players.
   - **Open in Plex Web** fallback.
-
+## Installer
+[windows11](https://github.com/Thehextechkid/lynx/releases/tag/v0.1.0)
 ## Run
 
 ```powershell
