@@ -5,6 +5,7 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
 
 
 ## What works today
+![Uploading Screenshot 2026-12-10 151251.png…]()
 
 - Auto-connects to `http://127.0.0.1:32400` using the token already stored by the
   local Plex Media Server in the registry (`HKCU\Software\Plex, Inc.\Plex Media Server`).
