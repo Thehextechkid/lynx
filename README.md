@@ -6,7 +6,7 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
 (`egui`/`eframe`). No WebView, no Electron.
 
 
-## What works today
+## Working
 
 - Auto-connects to `http://127.0.0.1:32400` using the token already stored by the
   local Plex Media Server in the registry (`HKCU\Software\Plex, Inc.\Plex Media Server`).
