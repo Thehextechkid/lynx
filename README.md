@@ -23,7 +23,7 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
   bitrate/file path), `Browse seasons/albums →` for container items, and
   `Season` / `Show` jump buttons from an episode.
 - Search across the whole server.
-- **Dashboard** (sidebar → 📊 Dashboard):
+- **Dashboard** (sidebar → Dashboard):
   - Stat chips: libraries, active sessions, total bandwidth, server claimed state.
   - **Now playing** cards per session: artwork, title/episode context, user and device,
     PLAYING/PAUSED badge, bandwidth, DIRECT PLAY vs TRANSCODE, progress with time,
@@ -32,7 +32,7 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
   - **Server activity graphs**: bandwidth, Plex process CPU and memory, sampled every
     second with a 2-minute window.
   - Auto-refresh every 2 s while the dashboard is open (toggleable), manual ⟳ Refresh.
-- **Server** (sidebar → ⚙ Server):
+- **Server** (sidebar → Server):
   - **Library actions** per section: Scan, Force scan, Analyze, Empty trash
     (with a confirmation dialog — irreversible).
   - **Preferences editor** for all 184 server settings: grouped by Plex group,
@@ -42,12 +42,12 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
 - **Editing and organisation**:
   - **Metadata editor** on any item: title, sort title, summary, year, content rating,
     studio. Only changed fields are sent (`PUT /library/metadata/{key}`).
-  - **Playlists** (sidebar → 🎞 Playlists): open any playlist, add the current item
+  - **Playlists** (sidebar →  Playlists): open any playlist, add the current item
     to an existing playlist or create a new playlist containing it, delete a
     playlist (with confirmation).
   - **Collections** (library header → Collections): create a collection, open one,
     add items from any item's detail panel, delete with confirmation.
-- **Embedded playback** (▶ Play here on any item):
+- **Embedded playback** :
   - mpv renders into a native child window inside the app, driven over its JSON IPC.
   - Play/pause (button or `Space`), seek slider, ±10 s / +30 s, volume, mute.
   - **Audio, subtitle and quality** pickers expand inline in the control bar, so the
