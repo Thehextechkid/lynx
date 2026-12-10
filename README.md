@@ -27,7 +27,7 @@ A native Windows desktop client for a local Plex Media Server, written in Rust
   - Stat chips: libraries, active sessions, total bandwidth, server claimed state.
   - **Now playing** cards per session: artwork, title/episode context, user and device,
     PLAYING/PAUSED badge, bandwidth, DIRECT PLAY vs TRANSCODE, progress with time,
-    plus remote **Pause / Resume**, **Stop**, **⏪ 30s**, **⏩ 30s** controls.
+    plus remote **Pause / Resume**, **Stop**, controls.
   - **Recently added** row across all libraries.
   - **Server activity graphs**: bandwidth, Plex process CPU and memory, sampled every
     second with a 2-minute window.
